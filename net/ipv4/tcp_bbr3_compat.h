@@ -20,7 +20,7 @@
 #include <net/tcp.h>
 #include <net/inet_connection_sock.h>
 
-/* Probe results baked for this tree (android15-6.6, 6.6.142),
+/* Probe results baked for this tree (android15-6.6, 6.6.162),
  * determined by direct inspection of the target headers - equivalent
  * to running gen_kconfig.py from hrimfaxi/tcp_bbr_modules against
  * this tree. Re-probe if the kernel base changes.
@@ -352,7 +352,7 @@ static inline void bbr_ece_ack_update(struct sock *sk, enum tcp_ca_event evt,
 #ifdef HAVE___TCP_SEND_ACK
 		if (inet_csk(sk)->icsk_ack.pending & ICSK_ACK_TIMER) {
 			bbr_ece_ack_cwr(sk, *ce_state);
-			__tcp_send_ack(sk, *prior_rcv_nxt);
+			__tcp_send_ack(sk, *prior_rcv_nxt, 0);
 		}
 #endif
 		inet_csk(sk)->icsk_ack.pending |= ICSK_ACK_NOW;
