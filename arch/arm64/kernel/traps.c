@@ -192,16 +192,16 @@ static int __die(const char *str, long err, struct pt_regs *regs)
 	pr_emerg("Internal error: %s: %016lx [#%d]" S_PREEMPT S_SMP "\n",
 		 str, err, ++die_counter);
 
-	/* trap and error numbers are mostly meaningless on ARM */
-	ret = notify_die(DIE_OOPS, str, regs, err, 0, SIGSEGV);
-	if (ret == NOTIFY_STOP)
-		return ret;
-
 	print_modules();
 	show_regs(regs);
 
 	dump_kernel_instr(KERN_EMERG, regs);
 
+	/* trap and error numbers are mostly meaningless on ARM */
+	ret = notify_die(DIE_OOPS, str, regs, err, 0, SIGSEGV);
+	if (ret == NOTIFY_STOP)
+		return ret;
+		
 	return ret;
 }
 
