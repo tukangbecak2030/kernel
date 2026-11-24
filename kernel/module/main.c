@@ -2861,6 +2861,8 @@ static bool rodin_skip_builtin_module(const char *name)
 		return true;
 	if (!strncmp(name, "zsmalloc", 8) && !name[8])
 		return true;
+	if (!strncmp(name, "mkp", 3) && !name[3])
+		return true;
 	return false;
 }
 
