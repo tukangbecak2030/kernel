@@ -74,3 +74,31 @@ bool cpufreq_this_cpu_can_update(struct cpufreq_policy *policy)
 		 rcu_dereference_sched(*this_cpu_ptr(&cpufreq_update_util_data)));
 }
 EXPORT_SYMBOL_GPL(cpufreq_this_cpu_can_update);
+
+/**
+ * cpufreq_cpu_dl_bw - deadline bandwidth of a CPU, in capacity units.
+ * @cpu: the CPU in question.
+ *
+ * cpu_bw_dl() is a static inline in kernel/sched/sched.h, so a governor
+ * compiled as its own object in drivers/cpufreq/ cannot call it directly.
+ * This wrapper keeps that knowledge inside the scheduler.
+ */
+unsigned long cpufreq_cpu_dl_bw(int cpu)
+{
+	return cpu_bw_dl(cpu_rq(cpu));
+}
+
+/**
+ * cpufreq_rq_is_capped - whether a CPU's runqueue is capped by uclamp_max.
+ * @cpu: the CPU in question.
+ *
+ * uclamp_rq_is_capped() is a static inline in kernel/sched/sched.h, for
+ * the same reason cpu_bw_dl() is: a governor compiled as its own object
+ * in drivers/cpufreq/ cannot reach it.  Governors need it to tell a dip
+ * in utilization they should ride out from one they should honour -- a
+ * ceiling the user asked for is not a dip.
+ */
+bool cpufreq_rq_is_capped(int cpu)
+{
+	return uclamp_rq_is_capped(cpu_rq(cpu));
+}

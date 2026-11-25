@@ -33,6 +33,18 @@ static inline unsigned long map_util_perf(unsigned long util)
 {
 	return util + (util >> 2);
 }
+/*
+ * Helpers for cpufreq governors that are compiled as their own object in
+ * drivers/cpufreq/ and therefore cannot reach the scheduler's private
+ * headers.
+ */
+unsigned long cpufreq_cpu_dl_bw(int cpu);
+bool cpufreq_rq_is_capped(int cpu);
+unsigned long effective_cpu_util(int cpu, unsigned long util,
+				 unsigned long *min, unsigned long *max);
+unsigned long cpu_util_cfs_boost(int cpu);
+u64 cpufreq_pelt_decay(u64 val, u64 delta_ns);
+
 #endif /* CONFIG_CPU_FREQ */
 
 #endif /* _LINUX_SCHED_CPUFREQ_H */
