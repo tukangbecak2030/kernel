@@ -1322,7 +1322,19 @@ static void adios_completed_request(struct request *rq, u64 now) {
 	struct adios_rq_data *rd = get_rq_data(rq);
 	union adios_in_flight_rqs ifr = { .scalar = 0 };
 
-	if (op_is_flush(rq->cmd_flags) || !rd)
+	/*
+	 * rq->rq_flags & RQF_USE_SCHED already filters out everything that
+	 * never went through ->prepare_request() (pure REQ_OP_FLUSH and
+	 * passthrough requests, which blk_mq_insert_request() bypasses
+	 * straight to hctx->dispatch), so !rd only catches requests that
+	 * were prepared but never inserted.
+	 *
+	 * Do not test op_is_flush() here: on a device advertising
+	 * QUEUE_FLAG_FUA, blk_insert_flush() keeps REQ_FUA in cmd_flags, so
+	 * the data write does get scheduled and accounted in
+	 * in_flight_rqs, but must still be subtracted on completion.
+	 */
+	if (!rd)
 		return;
 
 	if (rd->managed) {
