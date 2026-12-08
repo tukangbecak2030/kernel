@@ -360,15 +360,15 @@ void panic(const char *fmt, ...)
 
 	panic_other_cpus_shutdown(_crash_kexec_post_notifiers);
 
+	panic_print_sys_info(false);
+
+	kmsg_dump(KMSG_DUMP_PANIC);
+
 	/*
 	 * Run any panic handlers, including those that might need to
 	 * add information to the kmsg dump output.
 	 */
 	atomic_notifier_call_chain(&panic_notifier_list, 0, buf);
-
-	panic_print_sys_info(false);
-
-	kmsg_dump(KMSG_DUMP_PANIC);
 
 	/*
 	 * If you doubt kdump always works fine in any situation,
