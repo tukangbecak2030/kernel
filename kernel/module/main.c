@@ -2342,7 +2342,9 @@ static int check_modinfo(struct module *mod, struct load_info *info, int flags)
 	} else if (!same_magic(modmagic, vermagic, info->index.vers)) {
 		pr_err("%s: version magic '%s' should be '%s'\n",
 		       info->name, modmagic, vermagic);
-		return -ENOEXEC;
+		err = try_to_force_load(mod, "bad vermagic");
+		if (err)
+			return -ENOEXEC;
 	}
 
 	err = check_modinfo_livepatch(mod, info);
@@ -3061,8 +3063,6 @@ static bool rodin_skip_builtin_module(const char *name)
 		return true;
 	if (!strncmp(name, "zsmalloc", 8) && !name[8])
 		return true;
-	if (!strncmp(name, "mkp", 3) && !name[3])
-		return true;
 	return false;
 }
 
@@ -3135,14 +3135,15 @@ static int load_module(struct load_info *info, const char __user *uargs,
 	if (err)
 		goto free_copy;
 
-	err = early_mod_check(info, flags);
-	if (err)
-		goto free_copy;
-	/* RODIN: silently skip builtin zram/zsmalloc loads. */
+	/* RODIN: silently skip builtin zram/zsmalloc loads before KMI checks. */
 	if (rodin_skip_builtin_module(info->name)) {
 		pr_warn("module %s already built-in, skipping load\n", info->name);
 		goto free_copy;
 	}
+
+	err = early_mod_check(info, flags);
+	if (err)
+		goto free_copy;
 
 	/* Figure out module layout, and allocate all the memory. */
 	mod = layout_and_allocate(info, flags);
