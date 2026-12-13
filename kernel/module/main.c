@@ -1178,8 +1178,17 @@ static const struct kernel_symbol *resolve_symbol(struct module *mod,
 	}
 
 	if (!check_version(info, name, mod, fsa.crc)) {
-		fsa.sym = ERR_PTR(-EINVAL);
-		goto getname;
+		/*
+		 * Only allow force-load fallback for vmlinux symbols
+		 * (fsa.owner == NULL) so prebuilt non-OSS vendor modules
+		 * survive minor LTS CRC drift. Always reject inter-module
+		 * CRC mismatches (fsa.owner != NULL) such as adsp_v2 -> adsp,
+		 * where private struct layouts diverge and cause panics.
+		 */
+		if (fsa.owner || try_to_force_load(mod, name)) {
+			fsa.sym = ERR_PTR(-EINVAL);
+			goto getname;
+		}
 	}
 
 	err = verify_namespace_is_imported(info, fsa.sym, mod);
@@ -2342,7 +2351,9 @@ static int check_modinfo(struct module *mod, struct load_info *info, int flags)
 	} else if (!same_magic(modmagic, vermagic, info->index.vers)) {
 		pr_err("%s: version magic '%s' should be '%s'\n",
 		       info->name, modmagic, vermagic);
-		return -ENOEXEC;
+		err = try_to_force_load(mod, "bad vermagic");
+		if (err)
+			return -ENOEXEC;
 	}
 
 	err = check_modinfo_livepatch(mod, info);
@@ -3105,7 +3116,8 @@ static int early_mod_check(struct load_info *info, int flags)
 		return err;
 
 	/* Check module struct version now, before we try to use module. */
-	if (!check_modstruct_version(info, info->mod))
+	if (!check_modstruct_version(info, info->mod) &&
+	    try_to_force_load(info->mod, "module_layout"))
 		return -ENOEXEC;
 
 	err = check_modinfo(info->mod, info, flags);
