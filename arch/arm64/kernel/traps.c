@@ -15,6 +15,7 @@
 #include <linux/uaccess.h>
 #include <linux/hardirq.h>
 #include <linux/kdebug.h>
+#include <linux/kmsg_dump.h>
 #include <linux/module.h>
 #include <linux/kexec.h>
 #include <linux/delay.h>
@@ -196,6 +197,9 @@ static int __die(const char *str, long err, struct pt_regs *regs)
 	show_regs(regs);
 
 	dump_kernel_instr(KERN_EMERG, regs);
+
+	/* Ensure pstore/mtdoops capture the Oops before vendor DIE_OOPS handlers reset */
+	kmsg_dump(KMSG_DUMP_OOPS);
 
 	/* trap and error numbers are mostly meaningless on ARM */
 	ret = notify_die(DIE_OOPS, str, regs, err, 0, SIGSEGV);
