@@ -835,15 +835,7 @@ ifdef CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE
 KBUILD_CFLAGS += -O2
 KBUILD_RUSTFLAGS += -Copt-level=2
 else ifdef CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE_O3
-KBUILD_CFLAGS += -O3 -mcpu=cortex-a725 \
-                  	 -mllvm -polly \
-                  	 -mllvm -polly-ast-use-context \
-                  	 -mllvm -polly-invariant-load-hoisting \
-                  	 -mllvm -polly-loopfusion-greedy \
-                  	 -mllvm -polly-run-inliner \
-                  	 -mllvm -polly-vectorizer=stripmine \
-                 	 -mllvm -polly-position=before-vectorizer \
-                  	 -mllvm -polly-scheduling=dynamic
+KBUILD_CFLAGS += -O3 -mcpu=cortex-a725
 KBUILD_RUSTFLAGS += -Copt-level=3
 else ifdef CONFIG_CC_OPTIMIZE_FOR_SIZE
 KBUILD_CFLAGS += -Os
@@ -867,7 +859,8 @@ KBUILD_CFLAGS	+= -fvectorize -funroll-loops -mllvm -polly \
 		   -mllvm -polly-ast-use-context \
 		   -mllvm -polly-detect-keep-going \
 		   -mllvm -polly-invariant-load-hoisting \
-		   -mllvm -polly-vectorizer=stripmine
+		   -mllvm -polly-vectorizer=stripmine \
+		   -mllvm -polly-position=before-vectorizer
 
 ifeq ($(shell test $(CONFIG_CLANG_VERSION) -gt 130000; echo $$?),0)
 KBUILD_CFLAGS	+= -mllvm -polly-loopfusion-greedy=1 \
@@ -879,10 +872,6 @@ KBUILD_CFLAGS	+= -mllvm -polly-loopfusion-greedy=1 \
 		   -mllvm -polly-scheduling-chunksize=1
 else
 KBUILD_CFLAGS	+= -mllvm -polly-opt-fusion=max
-endif
-
-ifdef CONFIG_LD_DEAD_CODE_DATA_ELIMINATION
-POLLY_FLAGS	+= -mllvm -polly-run-dce
 endif
 endif
 
