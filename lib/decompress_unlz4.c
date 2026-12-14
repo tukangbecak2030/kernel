@@ -10,6 +10,7 @@
 #include "lz4/lz4_decompress.c"
 #else
 #include <linux/decompress/unlz4.h>
+#include <linux/printk.h>
 #endif
 #include <linux/types.h>
 #include <linux/lz4.h>
@@ -140,6 +141,14 @@ STATIC inline int INIT unlz4(u8 *input, long in_len,
 			inp += 4;
 			size -= 4;
 			if (chunksize > size) {
+#ifndef PREBOOT
+				long dump_len = (size + 4) < 16 ? (size + 4) : 16;
+
+				pr_info("unlz4: chunksize=0x%zx > size=%ld at off=%ld/%ld bytes=%*ph\n",
+					chunksize, size,
+					(long)(inp - input - 4), in_len,
+					(int)dump_len, inp - 4);
+#endif
 				error("data corrupted");
 				goto exit_2;
 			}
