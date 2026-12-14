@@ -55,7 +55,7 @@
 #define CPUFREQ_SMARTUTIL_PROGNAME "Smartutil CPUFreq Governor"
 #define CPUFREQ_SMARTUTIL_AUTHOR   "Artecxyz"
 
-#define CPUFREQ_SMARTUTIL_VERSION  "0.3.0"
+#define CPUFREQ_SMARTUTIL_VERSION  "0.3.1"
 
 /* SCHED_FLAG_SUGOV is private to kernel/sched/sched.h; hardcode here. */
 #define SCHED_FLAG_SUGOV	0x10000000
@@ -72,9 +72,9 @@
  * runs out of budget well below fmax, one that scales gently does not, and
  * neither needs its frequencies looked up by hand.
  */
-#define SMUT_CAP_POWER_LIGHT	45
-#define SMUT_CAP_POWER_MID	25
-#define SMUT_CAP_POWER_HEAVY	20
+#define SMUT_CAP_POWER_LIGHT	35
+#define SMUT_CAP_POWER_MID	50
+#define SMUT_CAP_POWER_HEAVY	65
 
 /*
  * latency_weight: lambda per mille of lambda_max.  Both floor tables are
@@ -143,6 +143,13 @@ struct smut_tunables {
 	unsigned int		nup_delay;
 };
 
+struct smut_ladder {
+	struct rcu_head		rcu;
+	unsigned int		rung[SMUT_LADDER_MAX];
+	u64			rung_delay_ns[SMUT_LADDER_MAX];
+	unsigned int		nrung;
+};
+
 struct smut_policy {
 	struct cpufreq_policy	*policy;
 
@@ -168,12 +175,10 @@ struct smut_policy {
 
 	/*
 	 * The ladder resolved for this policy, so a cluster only ever sees the
-	 * rungs it can actually reach. nrung counts them; nrung == 0 disables
-	 * the ladder for this policy. Published last, read on the update path.
+	 * rungs it can actually reach. NULL disables the ladder for this
+	 * policy. Replaced under smut_ladder_lock and read under RCU.
 	 */
-	unsigned int		rung[SMUT_LADDER_MAX];
-	u64			rung_delay_ns[SMUT_LADDER_MAX];
-	unsigned int		nrung;
+	struct smut_ladder __rcu *ladder;
 	int			step;		/* rung in force, nrung = none */
 	u64			step_since;	/* when the hold started, 0 = none */
 #ifdef CONFIG_ENERGY_MODEL
@@ -247,6 +252,13 @@ static DEFINE_PER_CPU(struct smut_cpu, smut_cpu);
  * since two rate limits can be written concurrently.
  */
 static DEFINE_MUTEX(smut_min_rate_lock);
+
+/*
+ * Serializes the ladder's tunables and the per-policy rungs derived from
+ * them: two stores, or a store racing a governor start/show, must not swap
+ * the list from under a rebuild or reader.
+ */
+static DEFINE_MUTEX(smut_ladder_lock);
 
 /************************ Governor internals ***********************/
 
@@ -561,6 +573,10 @@ static bool smut_em_floors(struct smut_policy *sg_policy, unsigned int weight)
 	WRITE_ONCE(sg_policy->em_table, rcu_dereference(pd->em_table));
 	table = em_perf_state_from_pd(pd);
 	nr = pd->nr_perf_states;
+	if (nr <= 0) {
+		rcu_read_unlock();
+		return false;
+	}
 	top = &table[nr - 1];
 
 	for (i = 0; i < nr - 1; i++) {
@@ -697,25 +713,27 @@ static void smut_speed_caps(struct smut_policy *sg_policy)
 	struct smut_tunables *tunables = sg_policy->tunables;
 	struct cpufreq_policy *policy = sg_policy->policy;
 	unsigned int min = policy->min, max_freq = policy->cpuinfo.max_freq;
+	unsigned int light, mid, heavy;
 
-	sg_policy->cap_light = smut_cap_freq(sg_policy,
-					     tunables->cap_light_power);
-	sg_policy->cap_mid = smut_cap_freq(sg_policy,
-					   tunables->cap_mid_power);
-	sg_policy->cap_heavy = smut_cap_freq(sg_policy,
-					     tunables->cap_heavy_power);
+	light = smut_cap_freq(sg_policy, READ_ONCE(tunables->cap_light_power));
+	mid = smut_cap_freq(sg_policy, READ_ONCE(tunables->cap_mid_power));
+	heavy = smut_cap_freq(sg_policy, READ_ONCE(tunables->cap_heavy_power));
 
 	/*
 	 * The ceiling clamps the floor as well as the request, so one below
 	 * policy->min would hold the CPU under its own minimum. Drop it
 	 * instead, and let fmax stand for "no ceiling".
 	 */
-	if (sg_policy->cap_light <= min)
-		sg_policy->cap_light = max_freq;
-	if (sg_policy->cap_mid <= min)
-		sg_policy->cap_mid = max_freq;
-	if (sg_policy->cap_heavy <= min)
-		sg_policy->cap_heavy = max_freq;
+	if (light <= min)
+		light = max_freq;
+	if (mid <= min)
+		mid = max_freq;
+	if (heavy <= min)
+		heavy = max_freq;
+
+	WRITE_ONCE(sg_policy->cap_light, light);
+	WRITE_ONCE(sg_policy->cap_mid, mid);
+	WRITE_ONCE(sg_policy->cap_heavy, heavy);
 }
 
 /*
@@ -827,23 +845,22 @@ static unsigned long smut_floor_util(struct smut_cpu *sg_cpu,
 /*
  * Resolve the tunables' list into this policy's rungs.  Called at start, on
  * a limits change (policy->min/max may have moved) and after a store.
+ * Caller holds smut_ladder_lock.
  */
 static void smut_ladder_rebuild(struct smut_policy *sg_policy)
 {
 	struct smut_tunables *tunables = sg_policy->tunables;
 	struct cpufreq_policy *policy = sg_policy->policy;
+	struct smut_ladder *new = NULL, *old;
 	unsigned int freq[SMUT_LADDER_MAX];
 	u64 delay[SMUT_LADDER_MAX];
 	unsigned int nrung = 0, nfreq, ndelay, i;
 
-	/* Take the ladder out of service while its rungs are rewritten. */
-	WRITE_ONCE(sg_policy->nrung, 0);
-
-	nfreq = READ_ONCE(tunables->nefficient_freq);
-	ndelay = READ_ONCE(tunables->nup_delay);
+	nfreq = tunables->nefficient_freq;
+	ndelay = tunables->nup_delay;
 
 	for (i = 0; i < nfreq; i++) {
-		unsigned int f = READ_ONCE(tunables->efficient_freq[i]);
+		unsigned int f = tunables->efficient_freq[i];
 
 		/*
 		 * Zero is how an empty or partly filled list arrives, and a
@@ -867,27 +884,32 @@ static void smut_ladder_rebuild(struct smut_policy *sg_policy)
 		 * a per-rung ladder as "50 60 90".
 		 */
 		delay[nrung] = ndelay ?
-			READ_ONCE(tunables->up_delay[min(i, ndelay - 1)]) : 0;
+			tunables->up_delay[min(i, ndelay - 1)] : 0;
 
 		freq[nrung++] = f;
 	}
 
-	for (i = 0; i < nrung; i++) {
-		WRITE_ONCE(sg_policy->rung[i], freq[i]);
-		WRITE_ONCE(sg_policy->rung_delay_ns[i], delay[i]);
+	if (nrung) {
+		new = kzalloc(sizeof(*new), GFP_KERNEL);
+		if (!new)
+			return;
+
+		for (i = 0; i < nrung; i++) {
+			new->rung[i] = freq[i];
+			new->rung_delay_ns[i] = delay[i];
+		}
+		new->nrung = nrung;
 	}
 
 	/*
-	 * Published last, and taken away first: the count goes to zero while
-	 * the rungs are being written, so a concurrent update sees either no
-	 * ladder or the finished one.  A torn u64 delay on a 32-bit build is
-	 * what that guards against -- the count is the only thing standing
-	 * between the reader and a half-written array.
+	 * Publish atomically via RCU so concurrent update-path readers on
+	 * weakly-ordered architectures see either the old complete ladder or
+	 * the new one, never a half-written array.
 	 */
-	WRITE_ONCE(sg_policy->nrung, nrung);
-
-	if (sg_policy->step > (int)nrung)
-		sg_policy->step = nrung;
+	old = rcu_replace_pointer(sg_policy->ladder, new,
+				  lockdep_is_held(&smut_ladder_lock));
+	if (old)
+		kfree_rcu(old, rcu);
 }
 
 /*
@@ -904,23 +926,25 @@ static void smut_ladder_rebuild(struct smut_policy *sg_policy)
 static unsigned int smut_ladder_apply(struct smut_policy *sg_policy,
 				      unsigned int freq, u64 time, bool *capped)
 {
-	unsigned int nrung = READ_ONCE(sg_policy->nrung);
-	unsigned int ceiling, next;
+	struct smut_ladder *ladder;
+	unsigned int nrung, ceiling, next, ret = freq;
 	int step, i;
 
 	if (capped)
 		*capped = false;
 
-	if (!nrung)
-		return freq;
+	rcu_read_lock();
+	ladder = rcu_dereference(sg_policy->ladder);
+	if (!ladder || !ladder->nrung)
+		goto out;
 
+	nrung = ladder->nrung;
 	step = sg_policy->step;
 	if (step > (int)nrung)
 		step = sg_policy->step = nrung;
 
 	/* step == nrung: every rung is unlocked, nothing is held back. */
-	ceiling = step == (int)nrung ? UINT_MAX :
-		  READ_ONCE(sg_policy->rung[step]);
+	ceiling = step == (int)nrung ? UINT_MAX : ladder->rung[step];
 
 	if (freq <= ceiling) {
 		/*
@@ -930,12 +954,12 @@ static unsigned int smut_ladder_apply(struct smut_policy *sg_policy,
 		 * the ladder caps, it does not floor.
 		 */
 		for (i = 0; i < (int)nrung; i++)
-			if (READ_ONCE(sg_policy->rung[i]) >= freq)
+			if (ladder->rung[i] >= freq)
 				break;
 
 		sg_policy->step = i;
 		sg_policy->step_since = 0;
-		return freq;
+		goto out;
 	}
 
 	/* Above the rung in force: hold at it until its dwell has passed. */
@@ -943,14 +967,16 @@ static unsigned int smut_ladder_apply(struct smut_policy *sg_policy,
 		sg_policy->step_since = time;
 		if (capped)
 			*capped = true;
-		return ceiling;
+		ret = ceiling;
+		goto out;
 	}
 
 	if ((s64)(time - sg_policy->step_since) <
-	    (s64)READ_ONCE(sg_policy->rung_delay_ns[step])) {
+	    (s64)ladder->rung_delay_ns[step]) {
 		if (capped)
 			*capped = true;
-		return ceiling;
+		ret = ceiling;
+		goto out;
 	}
 
 	/*
@@ -962,13 +988,14 @@ static unsigned int smut_ladder_apply(struct smut_policy *sg_policy,
 	sg_policy->step_since = step + 1 < (int)nrung ? time : 0;
 
 	if (step + 1 < (int)nrung) {
-		next = READ_ONCE(sg_policy->rung[step + 1]);
+		next = ladder->rung[step + 1];
 		if (capped)
 			*capped = next < freq;
-		return min(freq, next);
+		ret = min(freq, next);
 	}
-
-	return freq;
+out:
+	rcu_read_unlock();
+	return ret;
 }
 
 /**
@@ -1018,10 +1045,10 @@ static unsigned int smut_ladder_apply(struct smut_policy *sg_policy,
 static int smut_tier_permille(struct smut_policy *sg_policy, unsigned int load)
 {
 	struct smut_tunables *tunables = sg_policy->tunables;
-	unsigned int lo = tunables->target_load1;
-	unsigned int hi = tunables->target_load2;
-	int boost = tunables->boost_light_pct * 10;	/* per-mille */
-	int cut = tunables->cut_heavy_pct * 10;
+	unsigned int lo = READ_ONCE(tunables->target_load1);
+	unsigned int hi = READ_ONCE(tunables->target_load2);
+	int boost = READ_ONCE(tunables->boost_light_pct) * 10;	/* per-mille */
+	int cut = READ_ONCE(tunables->cut_heavy_pct) * 10;
 
 	if (lo && load < lo)
 		return boost - (int)((unsigned int)boost * load / lo);
@@ -1036,28 +1063,26 @@ static int smut_tier_permille(struct smut_policy *sg_policy, unsigned int load)
  * idle, cap_mid at target_load1, cap_heavy from target_load2 up.  The
  * three power budgets are untouched, they are simply joined instead of
  * stepped, so a few points of load jitter move the ceiling by a
- * fraction of a percent rather than by 13.6% of fmax.
+ * fraction of a percent rather than by a full tier step.
  */
 static unsigned int smut_tier_cap(struct smut_policy *sg_policy,
 				  unsigned int load)
 {
 	struct smut_tunables *tunables = sg_policy->tunables;
-	unsigned int lo = tunables->target_load1;
-	unsigned int hi = tunables->target_load2;
-	unsigned int light = sg_policy->cap_light;
-	unsigned int mid = sg_policy->cap_mid;
-	unsigned int heavy = sg_policy->cap_heavy;
-	long d;
+	unsigned int lo = READ_ONCE(tunables->target_load1);
+	unsigned int hi = READ_ONCE(tunables->target_load2);
+	unsigned int light = READ_ONCE(sg_policy->cap_light);
+	unsigned int mid = READ_ONCE(sg_policy->cap_mid);
+	unsigned int heavy = READ_ONCE(sg_policy->cap_heavy);
 
-	if (lo && load < lo) {
-		d = (long)light - (long)mid;
-		return light - (unsigned int)(d * (long)load / (long)lo);
-	}
-	if (hi > lo && load < hi) {
-		d = (long)mid - (long)heavy;
-		return mid - (unsigned int)(d * (long)(load - lo)
-				      / (long)(hi - lo));
-	}
+	if (lo && load < lo)
+		return (unsigned int)((long)light +
+				      ((long)mid - (long)light) * (long)load /
+				      (long)lo);
+	if (hi > lo && load < hi)
+		return (unsigned int)((long)mid +
+				      ((long)heavy - (long)mid) *
+				      (long)(load - lo) / (long)(hi - lo));
 	return heavy;
 }
 
@@ -1128,24 +1153,37 @@ static unsigned int smut_next_freq(struct smut_policy *sg_policy,
 	resolved = cpufreq_driver_resolve_freq(policy, freq);
 
 	/*
-	 * If the target frequency is less than 20% above the lower frequency,
-	 * use that lower frequency: the last fifth of an OPP step buys little
-	 * and costs the whole step.
+	 * If the target frequency is less than 20% of the step above the lower
+	 * OPP, stay on that lower OPP: the first fifth of an OPP step buys
+	 * little and costs the whole step.
 	 */
-	if (resolved > freq && freq > 0) {
-		unsigned int l_freq = cpufreq_driver_resolve_freq(policy,
-								  freq - 1);
+	if (policy->freq_table && resolved > freq && freq >= policy->min) {
+		int idx = cpufreq_frequency_table_target(policy, freq,
+							 CPUFREQ_RELATION_H);
 
-		if (freq - l_freq < l_freq / 5)
-			resolved = l_freq;
+		if (idx >= 0) {
+			unsigned int l_freq = policy->freq_table[idx].frequency;
+
+			if (l_freq >= policy->min && l_freq <= freq &&
+			    freq - l_freq < (resolved - l_freq) / 5)
+				resolved = cpufreq_driver_resolve_freq(policy,
+								       l_freq);
+		}
 	}
 
 	/*
 	 * Resolution can round the floor away. The ladder is the final cap,
 	 * so leave its result alone when it actually held the request back.
+	 * Resolve through the driver clamped to policy->max so thermal/user
+	 * limits and OPP alignment are respected.
 	 */
-	if (floor_freq && !ladder_capped && resolved < floor_freq)
-		resolved = floor_freq;
+	if (floor_freq && !ladder_capped) {
+		unsigned int min_floor = min(floor_freq, policy->max);
+
+		if (resolved < min_floor)
+			resolved = cpufreq_driver_resolve_freq(policy,
+							       min_floor);
+	}
 
 	return resolved;
 }
@@ -1423,7 +1461,7 @@ static void smut_update_single_perf(struct update_util_data *hook, u64 time,
 	 * give the ladder its say.
 	 */
 	if (!arch_scale_freq_invariant() ||
-	    READ_ONCE(sg_cpu->sg_policy->nrung)) {
+	    rcu_access_pointer(sg_cpu->sg_policy->ladder)) {
 		smut_update_single_freq(hook, time, flags);
 		return;
 	}
@@ -1551,13 +1589,6 @@ static void smut_irq_work(struct irq_work *irq_work)
 static struct smut_tunables *smut_global_tunables;
 static DEFINE_MUTEX(smut_global_tunables_lock);
 
-/*
- * Serializes the ladder's tunables and the per-policy rungs derived from
- * them: two stores, or a store racing a governor start, must not swap the
- * list from under a rebuild.
- */
-static DEFINE_MUTEX(smut_ladder_lock);
-
 static inline struct smut_tunables *to_smut_tunables(struct gov_attr_set *attr_set)
 {
 	return container_of(attr_set, struct smut_tunables, attr_set);
@@ -1567,11 +1598,11 @@ static inline struct smut_tunables *to_smut_tunables(struct gov_attr_set *attr_s
  * Plain tunables: only the value in struct smut_tunables changes, nothing
  * needs to be pushed into the per-policy state.
  */
-#define SMUT_TUNABLE_RW(name)						\
+#define SMUT_TUNABLE_RW(name, max_val)					\
 static ssize_t name##_show(struct gov_attr_set *attr_set, char *buf)	\
 {									\
 	struct smut_tunables *tunables = to_smut_tunables(attr_set);	\
-	return sprintf(buf, "%u\n", tunables->name);			\
+	return sprintf(buf, "%u\n", READ_ONCE(tunables->name));		\
 }									\
 									\
 static ssize_t								\
@@ -1580,10 +1611,10 @@ name##_store(struct gov_attr_set *attr_set, const char *buf, size_t count)\
 	struct smut_tunables *tunables = to_smut_tunables(attr_set);	\
 	unsigned int val;						\
 									\
-	if (kstrtouint(buf, 10, &val))					\
+	if (kstrtouint(buf, 10, &val) || val > (max_val))		\
 		return -EINVAL;						\
 									\
-	tunables->name = val;						\
+	WRITE_ONCE(tunables->name, val);				\
 	return count;							\
 }									\
 									\
@@ -1626,10 +1657,10 @@ static struct governor_attr name = __ATTR_RW(name)
 SMUT_RATE_LIMIT_RW(up_rate_limit_us, up_rate_delay_ns);
 SMUT_RATE_LIMIT_RW(down_rate_limit_us, down_rate_delay_ns);
 
-SMUT_TUNABLE_RW(target_load1);
-SMUT_TUNABLE_RW(target_load2);
-SMUT_TUNABLE_RW(boost_light_pct);
-SMUT_TUNABLE_RW(cut_heavy_pct);
+SMUT_TUNABLE_RW(target_load1, 100);
+SMUT_TUNABLE_RW(target_load2, 100);
+SMUT_TUNABLE_RW(boost_light_pct, 200);
+SMUT_TUNABLE_RW(cut_heavy_pct, 100);
 
 /*
  * The power budgets cannot use the plain macro either: the value lives in
@@ -1734,9 +1765,11 @@ static ssize_t efficient_freq_show(struct gov_attr_set *attr_set, char *buf)
 	unsigned int i;
 	ssize_t n = 0;
 
+	mutex_lock(&smut_ladder_lock);
 	for (i = 0; i < tunables->nefficient_freq; i++)
 		n += scnprintf(buf + n, SMUT_LADDER_TEXT - n, "%u ",
 			       tunables->efficient_freq[i]);
+	mutex_unlock(&smut_ladder_lock);
 
 	if (n)
 		n--;			/* drop the trailing space */
@@ -1783,10 +1816,12 @@ static ssize_t up_delay_show(struct gov_attr_set *attr_set, char *buf)
 	unsigned int i;
 	ssize_t n = 0;
 
+	mutex_lock(&smut_ladder_lock);
 	for (i = 0; i < tunables->nup_delay; i++)
 		n += scnprintf(buf + n, SMUT_LADDER_TEXT - n, "%u ",
 			       (unsigned int)(tunables->up_delay[i] /
 					      NSEC_PER_MSEC));
+	mutex_unlock(&smut_ladder_lock);
 
 	if (n)
 		n--;			/* drop the trailing space */
@@ -1897,6 +1932,7 @@ static struct smut_policy *smut_policy_alloc(struct cpufreq_policy *policy)
 
 static void smut_policy_free(struct smut_policy *sg_policy)
 {
+	kfree(rcu_dereference_protected(sg_policy->ladder, true));
 	kfree(sg_policy);
 }
 
@@ -2034,40 +2070,36 @@ static int smut_init(struct cpufreq_policy *policy)
 	}
 
 	/*
-	 * Defaults, kept conservative so nothing changes behaviour
-	 * dramatically before the owner has calibrated on real hardware:
+	 * Balanced defaults for cool daily use and steady sustained load:
 	 *
-	 *  - up_rate_limit_us   1ms   : react quickly when load appears
-	 *  - down_rate_limit_us 2ms   : let an idle CPU fall to policy->min
-	 *  - target_load1/2      40/80 : light / medium / heavy boundaries
-	 *  - boost_light_pct     10    : small headroom at light load
-	 *  - cut_heavy_pct       10    : trim at heavy load, main heat control
-	 *  - cap_*_power         45/25/20 : tier ceilings as a percent of the
-	 *                                top state's power, so they follow
-	 *                                the device: the frequency each one
-	 *                                buys is read off the Energy Model,
-	 *                                and is cbrt(power / 100) of fmax
-	 *                                without one.  They bind both the
-	 *                                util path and the floor, and are
-	 *                                the only thing that does -- neither
-	 *                                cut_heavy_pct nor latency_weight can
-	 *                                hold a busy CPU below fmax alone
-	 *  - latency_weight      216    : lambda per mille of lambda_max, i.e.
+	 *  - up_rate_limit_us   2ms   : damp micro-bursts while staying snappy
+	 *  - down_rate_limit_us 10ms  : hold frequency across frame gaps, then
+	 *                               drop cleanly to policy->min at idle
+	 *  - target_load1/2     45/85 : light / medium / heavy boundaries
+	 *  - boost_light_pct    8     : mild headroom at light load
+	 *  - cut_heavy_pct      8     : trim at heavy load to stay off fmax
+	 *  - cap_*_power        35/50/65 : tier ceilings as a percent of the
+	 *                                top state's power, read off the Energy
+	 *                                Model (or cbrt(power / 100) * fmax
+	 *                                without one). Keeps light load cool,
+	 *                                medium load at the efficiency knee,
+	 *                                and heavy load sustained without
+	 *                                spending the hottest top power band
+	 *  - latency_weight     216   : lambda per mille of lambda_max, i.e.
 	 *                                60% of fmax as the floor's ceiling
-	 *                                reached at p = 1, since both floor
-	 *                                tables scale with the policy's fmax;
-	 *                                cap_*_power bounds it either way
+	 *                                reached at p = 1; cap_*_power bounds
+	 *                                it either way
 	 *
 	 * The two directions are explicit rather than taken from
 	 * cpufreq_policy_transition_delay_us() so they stay independently
 	 * tunable.
 	 */
-	tunables->up_rate_limit_us	= 1000;
-	tunables->down_rate_limit_us	= 2000;
-	tunables->target_load1		= 40;
-	tunables->target_load2		= 80;
-	tunables->boost_light_pct	= 10;
-	tunables->cut_heavy_pct		= 10;
+	tunables->up_rate_limit_us	= 2000;
+	tunables->down_rate_limit_us	= 10000;
+	tunables->target_load1		= 45;
+	tunables->target_load2		= 85;
+	tunables->boost_light_pct	= 8;
+	tunables->cut_heavy_pct		= 8;
 	tunables->cap_light_power	= SMUT_CAP_POWER_LIGHT;
 	tunables->cap_mid_power		= SMUT_CAP_POWER_MID;
 	tunables->cap_heavy_power	= SMUT_CAP_POWER_HEAVY;
