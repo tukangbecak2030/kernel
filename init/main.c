@@ -1239,6 +1239,78 @@ static int __init initcall_blacklist(char *str)
 	return 1;
 }
 
+#ifdef CONFIG_LTO_CLANG
+static bool __init_or_module initcall_lto_stub_match(const char *fn_name,
+						     const char *entry)
+{
+	static const char prefix[] = "__initstub__";
+	const char *p, *sep, *q, *suffix;
+	size_t entry_len;
+
+	if (strncmp(fn_name, prefix, sizeof(prefix) - 1))
+		return false;
+
+	entry_len = strlen(entry);
+	if (!entry_len)
+		return false;
+
+	/*
+	 * Under CONFIG_LTO_CLANG, built-in initcall stubs are named:
+	 *   __initstub__<modname>__<counter>_<line>_<fn><id>
+	 * where <id> is [0-7], [1-7]s, early, rootfs, or con
+	 * (see include/linux/init.h).
+	 */
+	p = fn_name + sizeof(prefix) - 1;
+	while ((sep = strstr(p, "__")) != NULL) {
+		q = sep + 2;
+		if (!isdigit((unsigned char)*q)) {
+			p = sep + 1;
+			continue;
+		}
+		while (isdigit((unsigned char)*q))
+			q++;
+		if (*q != '_') {
+			p = sep + 1;
+			continue;
+		}
+		q++;
+		if (!isdigit((unsigned char)*q)) {
+			p = sep + 1;
+			continue;
+		}
+		while (isdigit((unsigned char)*q))
+			q++;
+		if (*q != '_') {
+			p = sep + 1;
+			continue;
+		}
+		q++;
+
+		if (strncmp(q, entry, entry_len))
+			return false;
+
+		suffix = q + entry_len;
+		if (!strcmp(suffix, "early") || !strcmp(suffix, "rootfs") ||
+		    !strcmp(suffix, "con"))
+			return true;
+		if (suffix[0] >= '0' && suffix[0] <= '7' &&
+		    (suffix[1] == '\0' ||
+		     (suffix[0] >= '1' && suffix[1] == 's' && suffix[2] == '\0')))
+			return true;
+
+		return false;
+	}
+
+	return false;
+}
+#else
+static inline bool initcall_lto_stub_match(const char *fn_name,
+					   const char *entry)
+{
+	return false;
+}
+#endif
+
 static bool __init_or_module initcall_blacklisted(initcall_t fn)
 {
 	struct blacklist_entry *entry;
@@ -1258,8 +1330,9 @@ static bool __init_or_module initcall_blacklisted(initcall_t fn)
 	strreplace(fn_name, ' ', '\0');
 
 	list_for_each_entry(entry, &blacklisted_initcalls, next) {
-		if (!strcmp(fn_name, entry->buf)) {
-			pr_debug("initcall %s blacklisted\n", fn_name);
+		if (!strcmp(fn_name, entry->buf) ||
+		    initcall_lto_stub_match(fn_name, entry->buf)) {
+			pr_info("initcall %s blacklisted\n", fn_name);
 			return true;
 		}
 	}
