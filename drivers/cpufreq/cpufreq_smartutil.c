@@ -66,6 +66,13 @@
 #define SMUT_FLOOR_N		65
 
 /*
+ * Minimum behind (0..1024) before the speed floor engages.  Three consecutive
+ * idle-free intervals (~12 ms) cross 128, so brief idle wakeups never trigger
+ * the Energy Model's non-zero s*(0) floor on little/mid clusters.
+ */
+#define SMUT_BEHIND_THRESH	128
+
+/*
  * Tier ceilings, as a percent of the top state's power.  The frequency a
  * budget buys is read off the Energy Model, so the same number means the
  * same amount of headroom everywhere: a core whose power climbs steeply
@@ -212,14 +219,6 @@ struct smut_cpu {
 	unsigned long		bw_max;
 
 	/*
-	 * The field below is for single-CPU policies only: the count of
-	 * times this CPU has entered nohz idle, as of the last update.
-	 */
-#ifdef CONFIG_NO_HZ_COMMON
-	unsigned long		saved_idle_calls;
-#endif
-
-	/*
 	 * Measured demand, closed on this CPU only: kcpustat of a remote CPU
 	 * would be read with this CPU's clock.
 	 */
@@ -264,18 +263,19 @@ static DEFINE_MUTEX(smut_ladder_lock);
 
 static void smut_update_min_rate_limit_ns(struct smut_policy *sg_policy)
 {
-	mutex_lock(&smut_min_rate_lock);
-	sg_policy->min_rate_limit_ns =
-		min(sg_policy->up_rate_delay_ns, sg_policy->down_rate_delay_ns);
-	mutex_unlock(&smut_min_rate_lock);
+	s64 min_rl;
 
+	mutex_lock(&smut_min_rate_lock);
+	min_rl = min(READ_ONCE(sg_policy->up_rate_delay_ns),
+		     READ_ONCE(sg_policy->down_rate_delay_ns));
+	WRITE_ONCE(sg_policy->min_rate_limit_ns, min_rl);
 	/*
 	 * The measured-demand interval follows the governor's own pace: an
 	 * interval shorter than a tick can be all busy by chance, which tells
 	 * nothing about falling behind.
 	 */
-	sg_policy->sample_delay_ns = max_t(s64, sg_policy->min_rate_limit_ns,
-				   TICK_NSEC);
+	WRITE_ONCE(sg_policy->sample_delay_ns, max_t(s64, min_rl, TICK_NSEC));
+	mutex_unlock(&smut_min_rate_lock);
 }
 
 static bool smut_up_down_rate_limit(struct smut_policy *sg_policy, u64 time,
@@ -290,11 +290,11 @@ static bool smut_up_down_rate_limit(struct smut_policy *sg_policy, u64 time,
 	 * so the two knobs can never block each other.
 	 */
 	if (next_freq > sg_policy->next_freq &&
-	    delta_ns < sg_policy->up_rate_delay_ns)
+	    delta_ns < READ_ONCE(sg_policy->up_rate_delay_ns))
 		return true;
 
 	if (next_freq < sg_policy->next_freq &&
-	    delta_ns < sg_policy->down_rate_delay_ns)
+	    delta_ns < READ_ONCE(sg_policy->down_rate_delay_ns))
 		return true;
 
 	return false;
@@ -339,8 +339,8 @@ static bool smut_should_update_freq(struct smut_policy *sg_policy, u64 time)
 	 * min_rate_limit_ns has elapsed; the direction-specific limits are
 	 * applied later, once the direction is known.
 	 */
-	return time - sg_policy->last_freq_update_time >=
-		sg_policy->min_rate_limit_ns;
+	return (s64)(time - sg_policy->last_freq_update_time) >=
+		READ_ONCE(sg_policy->min_rate_limit_ns);
 }
 
 static bool smut_update_next_freq(struct smut_policy *sg_policy, u64 time,
@@ -472,10 +472,33 @@ static inline bool smut_active(struct smut_cpu *sg_cpu)
 static void smut_sample(struct smut_cpu *sg_cpu, u64 time)
 {
 	struct smut_policy *sg_policy = sg_cpu->sg_policy;
-	u64 idle, wall, dw, di;
+	u64 idle, wall, dw, di, busy;
 
-	if (sg_cpu->cpu != smp_processor_id() ||
-	    (s64)(time - sg_cpu->last_sample) < sg_policy->sample_delay_ns)
+	if (sg_cpu->cpu != smp_processor_id()) {
+		/*
+		 * Cross-CPU wakeups run on the waker's CPU, where local
+		 * kcpustat sampling is skipped.  Still decay stale H/behind
+		 * over the elapsed idle span using sg_cpu's own rq clock so
+		 * waking an idle CPU never injects old pre-sleep demand.
+		 */
+		if (idle_cpu(sg_cpu->cpu) && sg_cpu->last_sample) {
+			s64 delta = (s64)(time - sg_cpu->last_sample);
+
+			if (delta >= READ_ONCE(sg_policy->sample_delay_ns)) {
+				if (sg_cpu->H)
+					sg_cpu->H = cpufreq_pelt_decay(sg_cpu->H,
+								       delta);
+				if (sg_cpu->behind)
+					sg_cpu->behind =
+						cpufreq_pelt_decay(sg_cpu->behind,
+								   delta);
+			}
+		}
+		return;
+	}
+
+	if ((s64)(time - sg_cpu->last_sample) <
+	    READ_ONCE(sg_policy->sample_delay_ns))
 		return;
 
 	/* io_busy = 0: a CPU waiting on I/O has nothing to run */
@@ -484,32 +507,26 @@ static void smut_sample(struct smut_cpu *sg_cpu, u64 time)
 	if (!dw)
 		return;
 	di = idle > sg_cpu->last_idle ? min(idle - sg_cpu->last_idle, dw) : 0;
+	busy = dw - di;
 
 	/*
 	 * D = busy * freq_scale * capacity, in PELT's units.
 	 *
-	 * get_cpu_idle_time() reports microseconds, so (dw - di) / dw is
-	 * already the busy fraction.  The two factors are not on PELT's
-	 * scale yet, though: topology_get_freq_scale() is f_curr / f_max in
-	 * SCHED_CAPACITY_SCALE units -- it reaches 1024, it is not
-	 * pre-shifted -- and arch_scale_cpu_capacity() is the CPU's own
-	 * capacity, so their product reaches SCHED_CAPACITY_SCALE^2 and has
-	 * to come back down by SCHED_CAPACITY_SHIFT.  That is what the
-	 * dw << SCHED_CAPACITY_SHIFT divisor does: it is dw scaled once, not
-	 * dw scaled twice over.
-	 *
-	 * Dividing by dw alone instead leaves D, and with it H, 1024 times
-	 * too large, and H then saturates every comparison it enters:
-	 * min(H, uclamp_max) collapses to uclamp_max and the floor's k
-	 * collapses to SMUT_FLOOR_N - 1, so the clusters sit at their tier
-	 * ceiling no matter what the load is.
+	 * Only let measured demand lift H when the CPU was genuinely busy
+	 * (>= 75% of the interval): when the CPU has plenty of idle time,
+	 * PELT is not censored and stays smooth without jumping on brief
+	 * background wakeups.
 	 */
-	sg_cpu->H = max_t(unsigned long,
-			  div64_u64((dw - di) *
-				    topology_get_freq_scale(sg_cpu->cpu) *
-				    arch_scale_cpu_capacity(sg_cpu->cpu),
-				    dw << SCHED_CAPACITY_SHIFT),
-			  cpufreq_pelt_decay(sg_cpu->H, dw * NSEC_PER_USEC));
+	sg_cpu->H = cpufreq_pelt_decay(sg_cpu->H, dw * NSEC_PER_USEC);
+	if (busy * 4 >= dw * 3) {
+		unsigned long demand =
+			div64_u64(busy *
+				  topology_get_freq_scale(sg_cpu->cpu) *
+				  arch_scale_cpu_capacity(sg_cpu->cpu),
+				  dw << SCHED_CAPACITY_SHIFT);
+
+		sg_cpu->H = max(sg_cpu->H, demand);
+	}
 
 	/*
 	 * An interval with no idle in it is censored: whatever the frequency
@@ -518,18 +535,20 @@ static void smut_sample(struct smut_cpu *sg_cpu, u64 time)
 	 * also the only evidence there is of a CPU falling behind, so it
 	 * feeds p and nothing else.
 	 *
-	 * One idle-free interval means little -- a tick without idle is
-	 * ordinary on a CPU that is keeping up -- so p integrates instead of
-	 * following.  A run counter would be cheaper and is what was here
-	 * before, but it is a step function of how many intervals happen to
-	 * have fallen idle-free, and a CPU sitting on the edge of keeping up
-	 * flips the indicator every sample, so the run count flickers and
-	 * the floor followed it up and down.
+	 * On any interval with idle time, drain p by at least 1 so it never
+	 * stalls at 15 (where 15 >> 4 == 0), and also apply PELT-rate decay
+	 * over di so long nohz idle periods clear p promptly on wakeup.
 	 */
-	if (!di)
+	if (!di) {
 		sg_cpu->behind += (1024 - sg_cpu->behind) >> 4;
-	else if (sg_cpu->behind)
-		sg_cpu->behind -= sg_cpu->behind >> 4;
+	} else if (sg_cpu->behind) {
+		unsigned int decayed = cpufreq_pelt_decay(sg_cpu->behind,
+							  di * NSEC_PER_USEC);
+		unsigned int step_down = sg_cpu->behind -
+					 max(sg_cpu->behind >> 4, 1U);
+
+		sg_cpu->behind = min(decayed, step_down);
+	}
 	sg_cpu->last_sample = time;
 	sg_cpu->last_wall = wall;
 	sg_cpu->last_idle = idle;
@@ -745,6 +764,10 @@ static void smut_speed_floors(struct smut_policy *sg_policy)
 {
 	unsigned int weight = READ_ONCE(sg_policy->tunables->latency_weight);
 
+#ifdef CONFIG_ENERGY_MODEL
+	if (!sg_policy->em_pd)
+		sg_policy->em_pd = em_cpu_get(sg_policy->policy->cpu);
+#endif
 	if (!smut_em_floors(sg_policy, weight))
 		smut_cube_floors(sg_policy, weight);
 
@@ -762,13 +785,14 @@ static unsigned int smut_floor(struct smut_cpu *sg_cpu, unsigned long max_cap)
 	unsigned int floor, k;
 
 	/*
-	 * No measured demand means no work to be behind, so an idle CPU
-	 * takes no floor and can settle at policy->min.
-	 *
-	 * The case the floor exists for is unaffected: a saturated CPU has
-	 * D = capacity, so H is full and the gate opens.
+	 * Only engage the speed floor once the CPU is actually falling behind
+	 * (sustained idle-free intervals).  With an Energy Model, floor[0] is
+	 * the minimum-energy OPP s*(0) rather than policy->min, so applying it
+	 * when behind is low would pull idle/lightly-loaded CPUs up on every
+	 * brief wakeup.
 	 */
-	if (!smut_active(sg_cpu) || !sg_cpu->H)
+	if (!smut_active(sg_cpu) || !sg_cpu->H ||
+	    sg_cpu->behind < SMUT_BEHIND_THRESH)
 		return 0;
 
 	/*
@@ -1329,38 +1353,14 @@ static void smut_iowait_apply(struct smut_cpu *sg_cpu, u64 time,
 
 	/*
 	 * sg_cpu->util is already in capacity scale; convert iowait_boost
-	 * into the same scale so we can compare.
+	 * into the same scale and respect uclamp_max (bw_max) just like
+	 * schedutil so background I/O cannot bypass cgroup frequency caps.
 	 */
 	boost = (sg_cpu->iowait_boost * max_cap) >> SCHED_CAPACITY_SHIFT;
+	boost = min(boost, sg_cpu->bw_max);
 	if (sg_cpu->util < boost)
 		sg_cpu->util = boost;
 }
-
-/*
- * Whether this CPU has been idle since the governor last looked.
- *
- * The nohz idle-entry counter only moves when the CPU actually goes
- * idle, so an unchanged count means it has not: every interval since the
- * last update was spent running something.  A utilization that has
- * fallen in the meantime is a run of work ending, not a load going away,
- * and paying a transition for it buys nothing.
- *
- * This is the whole of schedutil's answer to a twitchy frequency, and it
- * is only meaningful on the single-CPU paths, where the callback is for
- * one CPU and its rq is held.
- */
-#ifdef CONFIG_NO_HZ_COMMON
-static bool smut_cpu_is_busy(struct smut_cpu *sg_cpu)
-{
-	unsigned long idle_calls = tick_nohz_get_idle_calls_cpu(sg_cpu->cpu);
-	bool ret = idle_calls == sg_cpu->saved_idle_calls;
-
-	sg_cpu->saved_idle_calls = idle_calls;
-	return ret;
-}
-#else
-static inline bool smut_cpu_is_busy(struct smut_cpu *sg_cpu) { return false; }
-#endif /* CONFIG_NO_HZ_COMMON */
 
 /*
  * Make smut_should_update_freq() ignore the rate limit when DL
@@ -1400,9 +1400,8 @@ static void smut_update_single_freq(struct update_util_data *hook, u64 time,
 	struct smut_cpu *sg_cpu = container_of(hook, struct smut_cpu, update_util);
 	struct smut_policy *sg_policy = sg_cpu->sg_policy;
 	unsigned long max_cap;
-	unsigned int cached_freq, next_f;
+	unsigned int next_f;
 
-	cached_freq = sg_policy->cached_raw_freq;
 	max_cap = arch_scale_cpu_capacity(sg_cpu->cpu);
 
 	if (!smut_update_single_common(sg_cpu, time, max_cap, flags))
@@ -1410,21 +1409,6 @@ static void smut_update_single_freq(struct update_util_data *hook, u64 time,
 
 	next_f = smut_next_freq(sg_policy, sg_cpu->util, max_cap,
 			       smut_floor(sg_cpu, max_cap), time);
-
-	/*
-	 * Do not reduce the frequency if the CPU has not been idle
-	 * recently, as the reduction is likely to be premature then.
-	 *
-	 * Except when the rq is capped by uclamp_max.
-	 */
-	if (!cpufreq_rq_is_capped(sg_cpu->cpu) &&
-	    smut_cpu_is_busy(sg_cpu) && next_f < sg_policy->next_freq &&
-	    !sg_policy->need_freq_update) {
-		next_f = sg_policy->next_freq;
-
-		/* Restore cached freq as next_freq has changed. */
-		sg_policy->cached_raw_freq = cached_freq;
-	}
 
 	if (!smut_update_next_freq(sg_policy, time, next_f))
 		return;
@@ -1447,7 +1431,7 @@ static void smut_update_single_perf(struct update_util_data *hook, u64 time,
 				     unsigned int flags)
 {
 	struct smut_cpu *sg_cpu = container_of(hook, struct smut_cpu, update_util);
-	unsigned long max_cap, prev_util = sg_cpu->util;
+	unsigned long max_cap;
 
 	/*
 	 * Fall back to the "frequency" path if frequency invariance is not
@@ -1470,17 +1454,6 @@ static void smut_update_single_perf(struct update_util_data *hook, u64 time,
 
 	if (!smut_update_single_common(sg_cpu, time, max_cap, flags))
 		return;
-
-	/*
-	 * Do not reduce the target performance level if the CPU has not
-	 * been idle recently, as the reduction is likely to be premature
-	 * then.
-	 *
-	 * Except when the rq is capped by uclamp_max.
-	 */
-	if (!cpufreq_rq_is_capped(sg_cpu->cpu) &&
-	    smut_cpu_is_busy(sg_cpu) && sg_cpu->util < prev_util)
-		sg_cpu->util = prev_util;
 
 	/*
 	 * The floor is handed over in capacity units. The per-tier ceilings
@@ -1629,7 +1602,7 @@ static struct governor_attr name = __ATTR_RW(name)
 static ssize_t name##_show(struct gov_attr_set *attr_set, char *buf)	\
 {									\
 	struct smut_tunables *tunables = to_smut_tunables(attr_set);	\
-	return sprintf(buf, "%u\n", tunables->name);			\
+	return sprintf(buf, "%u\n", READ_ONCE(tunables->name));		\
 }									\
 									\
 static ssize_t								\
@@ -1639,13 +1612,13 @@ name##_store(struct gov_attr_set *attr_set, const char *buf, size_t count)\
 	struct smut_policy *sg_policy;					\
 	unsigned int val;						\
 									\
-	if (kstrtouint(buf, 10, &val))					\
+	if (kstrtouint(buf, 10, &val) || val > 10000000)		\
 		return -EINVAL;						\
 									\
-	tunables->name = val;						\
+	WRITE_ONCE(tunables->name, val);				\
 									\
 	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) { \
-		sg_policy->field = (s64)val * NSEC_PER_USEC;		\
+		WRITE_ONCE(sg_policy->field, (s64)val * NSEC_PER_USEC);	\
 		smut_update_min_rate_limit_ns(sg_policy);		\
 	}								\
 									\
@@ -1684,8 +1657,11 @@ static ssize_t name##_store(struct gov_attr_set *attr_set,		\
 	WRITE_ONCE(tunables->name, power);				\
 									\
 	list_for_each_entry(sg_policy, &attr_set->policy_list,		\
-			    tunables_hook)				\
+			    tunables_hook) {				\
 		smut_speed_caps(sg_policy);				\
+		smp_wmb();						\
+		WRITE_ONCE(sg_policy->limits_changed, true);		\
+	}								\
 									\
 	return count;							\
 }									\
@@ -1717,8 +1693,11 @@ static ssize_t latency_weight_store(struct gov_attr_set *attr_set,
 
 	WRITE_ONCE(tunables->latency_weight, weight);
 
-	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook)
+	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
 		smut_speed_floors(sg_policy);
+		smp_wmb();
+		WRITE_ONCE(sg_policy->limits_changed, true);
+	}
 
 	return count;
 }
@@ -1801,8 +1780,11 @@ static ssize_t efficient_freq_store(struct gov_attr_set *attr_set,
 	WRITE_ONCE(tunables->efficient_freq, new);
 	WRITE_ONCE(tunables->nefficient_freq, n);
 
-	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook)
+	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
 		smut_ladder_rebuild(sg_policy);
+		smp_wmb();
+		WRITE_ONCE(sg_policy->limits_changed, true);
+	}
 
 	mutex_unlock(&smut_ladder_lock);
 	kfree(old);
@@ -1860,8 +1842,11 @@ static ssize_t up_delay_store(struct gov_attr_set *attr_set,
 	WRITE_ONCE(tunables->up_delay, new);
 	WRITE_ONCE(tunables->nup_delay, n);
 
-	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook)
+	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
 		smut_ladder_rebuild(sg_policy);
+		smp_wmb();
+		WRITE_ONCE(sg_policy->limits_changed, true);
+	}
 
 	mutex_unlock(&smut_ladder_lock);
 	kfree(old);
@@ -2073,8 +2058,7 @@ static int smut_init(struct cpufreq_policy *policy)
 	 * Balanced defaults for cool daily use and steady sustained load:
 	 *
 	 *  - up_rate_limit_us   2ms   : damp micro-bursts while staying snappy
-	 *  - down_rate_limit_us 10ms  : hold frequency across frame gaps, then
-	 *                               drop cleanly to policy->min at idle
+	 *  - down_rate_limit_us 4ms   : settle quickly at idle without jitter
 	 *  - target_load1/2     45/85 : light / medium / heavy boundaries
 	 *  - boost_light_pct    8     : mild headroom at light load
 	 *  - cut_heavy_pct      8     : trim at heavy load to stay off fmax
@@ -2095,7 +2079,7 @@ static int smut_init(struct cpufreq_policy *policy)
 	 * tunable.
 	 */
 	tunables->up_rate_limit_us	= 2000;
-	tunables->down_rate_limit_us	= 10000;
+	tunables->down_rate_limit_us	= 4000;
 	tunables->target_load1		= 45;
 	tunables->target_load2		= 85;
 	tunables->boost_light_pct	= 8;
