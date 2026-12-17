@@ -70,7 +70,11 @@ CONFIG_ARM64_PMEM=y
 CONFIG_RANDOMIZE_BASE=y
 # CONFIG_RANDOMIZE_MODULE_REGION_FULL is not set
 CONFIG_UNWIND_PATCH_PAC_INTO_SCS=y
+<<<<<<< HEAD
 CONFIG_CMDLINE="console=ttynull stack_depot_disable=on cgroup_disable=pressure kasan=off kasan.stacktrace=off kvm-arm.mode=protected bootconfig ioremap_guard noirqdebug initcall_blacklist=ufshcd_core_init ramoops.mem_address=0x6ec00000 ramoops.mem_size=0x410000 ramoops.pmsg_size=0x200000 ramoops.console_size=0x200000"
+=======
+CONFIG_CMDLINE="console=ttynull stack_depot_disable=on cgroup_disable=pressure kasan=off kasan.stacktrace=off kvm-arm.mode=protected bootconfig ioremap_guard noirqdebug"
+>>>>>>> merg1/main
 CONFIG_CMDLINE_EXTEND=y
 # CONFIG_DMI is not set
 CONFIG_HIBERNATION=y
@@ -427,6 +431,11 @@ CONFIG_KEYBOARD_GPIO=y
 # CONFIG_MOUSE_PS2 is not set
 CONFIG_INPUT_JOYSTICK=y
 CONFIG_JOYSTICK_XPAD=y
+<<<<<<< HEAD
+=======
+CONFIG_JOYSTICK_XPAD_FF=y
+CONFIG_JOYSTICK_XPAD_LEDS=y
+>>>>>>> merg1/main
 CONFIG_INPUT_TOUCHSCREEN=y
 CONFIG_INPUT_MISC=y
 CONFIG_INPUT_UINPUT=y
@@ -658,6 +667,10 @@ CONFIG_ANDROID_DEBUG_SYMBOLS=y
 CONFIG_ANDROID_VENDOR_HOOKS=y
 CONFIG_ANDROID_DEBUG_KINFO=y
 CONFIG_ANDROID_WRAPFD=y
+<<<<<<< HEAD
+=======
+CONFIG_ANDROID_WRAPFD_KUNIT_TEST=m
+>>>>>>> merg1/main
 CONFIG_LIBNVDIMM=y
 CONFIG_EXT4_FS=y
 CONFIG_EXT4_FS_POSIX_ACL=y
@@ -825,7 +838,7 @@ CONFIG_LSM="landlock,lockdown,yama,loadpin,safesetid,selinux,smack,tomoyo,apparm
 CONFIG_TMPFS_XATTR=y
 CONFIG_TMPFS_POSIX_ACL=y
 CONFIG_NET_SCH_DEFAULT=y
-CONFIG_DEFAULT_FQ_CODEL=y
+CONFIG_DEFAULT_FQ=y
 CONFIG_DEFAULT_NET_SCH="fq"
 CONFIG_CPQ_IOSCHED=y
 CONFIG_SCHED_CLUSTER=y
